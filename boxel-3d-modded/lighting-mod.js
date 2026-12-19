@@ -177,7 +177,7 @@
       <div class="lm-section">
         <div class="lm-title">Player glow</div>
         ${row('Color', '<input id="lm-pcolor" type="color">')}
-        ${row('Intensity', '<input id="lm-pint" type="range" min="0" max="32000" step="500">', 'lm-pint-v')}
+        ${row('Intensity', '<input id="lm-pint" type="range" min="0" max="100000" step="500">', 'lm-pint-v')}
         ${row('Distance', '<input id="lm-pdist" type="range" min="0" max="1000" step="10">', 'lm-pdist-v')}
       </div>
       <button class="lm-reset" id="lm-reset">Reset lighting</button>
