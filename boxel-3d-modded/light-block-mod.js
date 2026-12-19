@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Boxel 3d Light Block Mod
 // @namespace    http://tampermonkey.net/
-// @version      1.1.0
-// @description  Light blocks for the level editor. Each block has its own brightness, reach, flicker, and color settings.
+// @version      2.0.0
+// @description  Light blocks for the level editor. Each block lights its surroundings from its whole box, with its own brightness, reach, flicker, and color.
 // @author       GreenJetPack
 // @match        *://*.github.io/Boxel-3d-Greens-Mods/*
 // @grant        none
@@ -17,35 +17,51 @@
 
   const BASE = 'light';                 // the block's class starts with this word
   const DEFAULT_COLOR = '#ffe6a8';      // warm white
-  const BASE_INTENSITY = 60000;         // strength at the reference distance
-  const REFERENCE_DISTANCE = 500;
-
-  // Each block uses 4 small lights, one near each corner of its middle plane.
-  // Together they spread the light across the whole block instead of one point.
-  // Offsets are in block units (the block is 1 unit wide before scaling).
-  const GLOW_CORNERS = [[-0.25, -0.25], [0.25, -0.25], [-0.25, 0.25], [0.25, 0.25]];
+  const MAX_LIGHTS = 16;                // light blocks per level that the shader can handle
+  const STRENGTH = 1.0;                 // light strength at brightness 1
+  const SELF_GAP = 0.01;                // ignore surfaces this close to the light box (the block itself)
 
   let palette, panel, shownBlock = null;
-  let brightInput, reachInput, flickerInput, colorInput;
-  let brightValue, reachValue;
+  let brightInput, reachInput, flickerInput, colorInput, brightValue, reachValue;
+  let Vec3, Col;                        // three.js classes from the game
+  let lights = [];                      // light blocks currently in the level
+
+  // Values shared by every patched material. Changing these updates all of them.
+  const shared = {
+    uBoxCount: { value: 0 },
+    uBoxMin: { value: [] },
+    uBoxMax: { value: [] },
+    uBoxColor: { value: [] },
+    uBoxStrength: { value: [] },
+    uBoxReach: { value: [] }
+  };
 
   // Wait until the game has started
   const waiter = setInterval(function () {
-    if (window.app && app.level && app.level.entityFactory && app.levelEditor && app.player) {
+    if (window.app && app.level && app.level.entityFactory && app.levelEditor && app.player && app.light) {
       clearInterval(waiter);
       init();
     }
   }, 100);
 
   function init() {
+    Vec3 = app.light.position.constructor;
+    Col = app.light.color.constructor;
+    for (let i = 0; i < MAX_LIGHTS; i++) {
+      shared.uBoxMin.value.push(new Vec3());
+      shared.uBoxMax.value.push(new Vec3());
+      shared.uBoxColor.value.push(new Vec3());
+      shared.uBoxStrength.value.push(0);
+      shared.uBoxReach.value.push(100);
+    }
+
     addStyles();
     buildPalette();
     buildPanel();
 
-    // 1. Make the factory create light blocks.
-    //    Settings are stored in the class name, e.g. "light_200_300_1":
-    //    brightness 200%, reach 300 (0 = automatic), flicker on (1 = on, 0 = off).
-    //    The level file saves the class name, so the settings save and load with the level.
+    // Make the factory create light blocks.
+    // Settings are stored in the class name, e.g. "light_200_300_1":
+    // brightness 200%, reach 300 (0 = automatic), flicker on (1 = on, 0 = off).
     const factory = app.level.entityFactory;
     const originalCreate = factory.createObject;
     factory.createObject = function (type, options) {
@@ -53,18 +69,18 @@
 
       const block = originalCreate.call(this, 'cube', options || { color: DEFAULT_COLOR });
       block.body.class = type;
-      addBlockLight(block);
       return block;
     };
 
-    // 2. Keep every light updated every frame (this makes flicker smooth)
+    // Every frame: update the light values for the shader
     function loop() {
-      syncLights();
+      updateLights();
       requestAnimationFrame(loop);
     }
     requestAnimationFrame(loop);
 
-    // 3. Keep the palette button and settings panel in the right state
+    // Regularly: patch new block materials and keep the palette and panel right
+    setInterval(patchLevelMaterials, 200);
     setInterval(refreshPalette, 200);
     setInterval(refreshPanel, 100);
   }
@@ -84,7 +100,6 @@
     return isNaN(n) ? fallback : n;
   }
 
-  // Read the settings from the class name
   function readSettings(block) {
     const parts = block.body.class.split('_');
     return {
@@ -94,7 +109,6 @@
     };
   }
 
-  // Save the settings into the class name
   function writeSettings(block, s) {
     block.body.class = BASE + '_' + Math.round(s.brightness * 100) + '_' + Math.round(s.reach) + '_' + (s.flicker ? 1 : 0);
   }
@@ -106,52 +120,106 @@
     return Math.max(100, size * 25);
   }
 
-  // Create the corner lights once per block
-  function addBlockLight(block) {
-    if (block.glowLights) return;
+  // ---------- Shader ----------
 
-    // Remove the single center light from the earlier version, if present
-    if (block.light) {
-      block.remove(block.light);
-      block.light = null;
+  // Added to the top of every block's fragment shader
+  const FRAGMENT_HEADER = `
+    #define LB_MAX 16
+    uniform int uBoxCount;
+    uniform vec3 uBoxMin[LB_MAX];
+    uniform vec3 uBoxMax[LB_MAX];
+    uniform vec3 uBoxColor[LB_MAX];
+    uniform float uBoxStrength[LB_MAX];
+    uniform float uBoxReach[LB_MAX];
+    varying vec3 vBoxWorldPos;
+    varying vec3 vBoxWorldNormal;
+
+    // Light from every light block box, spread across the whole box
+    vec3 boxLight(vec3 albedo) {
+      vec3 total = vec3(0.0);
+      vec3 n = normalize(vBoxWorldNormal);
+      for (int i = 0; i < LB_MAX; i++) {
+        if (i >= uBoxCount) break;
+
+        // Closest point on the light box to this pixel
+        vec3 closest = clamp(vBoxWorldPos, uBoxMin[i], uBoxMax[i]);
+        vec3 toLight = closest - vBoxWorldPos;
+        float d = length(toLight);
+        if (d < ${SELF_GAP}) continue; // skip the light's own block
+
+        float falloff = pow(clamp(1.0 - d / uBoxReach[i], 0.0, 1.0), 2.0) * uBoxStrength[i];
+        vec3 L = toLight / d;
+        float facing = clamp((dot(n, L) + 0.5) / 1.5, 0.0, 1.0); // soft lighting
+        total += uBoxColor[i] * falloff * facing;
+      }
+      return total * albedo;
     }
+  `;
 
-    const PointLightClass = app.player.light.constructor; // the game's PointLight
-    block.glowLights = [];
-    GLOW_CORNERS.forEach(function (corner) {
-      const light = new PointLightClass(DEFAULT_COLOR, 0, REFERENCE_DISTANCE);
-      light.position.set(corner[0], corner[1], 0); // middle plane of the block
-      block.add(light);
-      block.glowLights.push(light);
+  // Added to the top of every block's vertex shader
+  const VERTEX_HEADER = `
+    varying vec3 vBoxWorldPos;
+    varying vec3 vBoxWorldNormal;
+  `;
+
+  // Connect a block material to the shared light values
+  function patchMaterial(material) {
+    if (material.userData.lightBlockPatched) return;
+    material.userData.lightBlockPatched = true;
+
+    // Each material gets its own compiled program, so each one runs the patch above
+    material.customProgramCacheKey = function () { return 'light-block-box-' + material.uuid; };
+
+    material.onBeforeCompile = function (shader) {
+      Object.assign(shader.uniforms, shared);
+
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\n' + VERTEX_HEADER)
+        .replace('#include <project_vertex>', '#include <project_vertex>\n' +
+          'vBoxWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;\n' +
+          'vBoxWorldNormal = normalize(transpose(inverse(mat3(modelMatrix))) * objectNormal);');
+
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\n' + FRAGMENT_HEADER)
+        .replace('#include <opaque_fragment>', 'outgoingLight += boxLight(diffuseColor.rgb);\n#include <opaque_fragment>');
+    };
+    material.needsUpdate = true;
+  }
+
+  // Find every block mesh in the level and patch its material
+  function patchLevelMaterials() {
+    if (!app.level) return;
+    app.level.children.forEach(function (child) {
+      if (!child.traverse) return;
+      child.traverse(function (obj) {
+        if (obj.isMesh && obj.material && obj.material.isMeshPhongMaterial) patchMaterial(obj.material);
+      });
     });
   }
 
-  // Update every light block's light from its settings
-  function syncLights() {
+  // Light values for the shader, every frame
+  function updateLights() {
     if (!app.level) return;
+
+    lights = app.level.children.filter(isLightBlock).slice(0, MAX_LIGHTS);
+    shared.uBoxCount.value = lights.length;
+
     const now = performance.now();
-
-    app.level.children.forEach(function (block) {
-      if (!isLightBlock(block)) return;
-      addBlockLight(block);
-
+    lights.forEach(function (block, i) {
       const s = readSettings(block);
-      const distance = reachFor(block, s);
+      const half = { x: block.scale.x * 0.5, y: block.scale.y * 0.5, z: block.scale.z * 0.5 };
 
       // Flicker: a gentle wobble, each block offset by its position
       let wobble = 1;
       if (s.flicker) wobble = 0.75 + 0.25 * Math.sin(now * 0.012 + block.position.x * 0.1 + block.position.y * 0.07);
 
-      // Keep the same total strength at any reach. The corner lights share it,
-      // so from far away the block still looks like one light of the same strength.
-      const count = block.glowLights.length;
-      const intensity = BASE_INTENSITY * Math.pow(distance / REFERENCE_DISTANCE, 2) * s.brightness * wobble / count;
+      shared.uBoxMin.value[i].set(block.position.x - half.x, block.position.y - half.y, block.position.z - half.z);
+      shared.uBoxMax.value[i].set(block.position.x + half.x, block.position.y + half.y, block.position.z + half.z);
 
-      block.glowLights.forEach(function (light) {
-        light.color.set(block.color);
-        light.distance = distance;
-        light.intensity = intensity;
-      });
+      const c = new Col(block.color);
+      shared.uBoxColor.value[i].set(c.r, c.g, c.b);
+      shared.uBoxStrength.value[i] = STRENGTH * s.brightness * wobble;
+      shared.uBoxReach.value[i] = Math.max(1, reachFor(block, s));
     });
   }
 
@@ -249,7 +317,6 @@
     brightValue = document.getElementById('lb-bright-v');
     reachValue = document.getElementById('lb-reach-v');
 
-    // Live preview while dragging, one undo step when released
     // Brightness and color keep the current reach. Moving reach sets it by hand.
     [brightInput, colorInput].forEach(function (el) {
       el.addEventListener('input', applyToBlock);
@@ -263,7 +330,6 @@
     });
   }
 
-  // Copy the selected block's settings into the controls
   function showValues(block) {
     const s = readSettings(block);
     brightInput.value = s.brightness;
@@ -279,7 +345,6 @@
     reachValue.textContent = Math.round(reachInput.value);
   }
 
-  // Write the controls into the selected block
   function applyToBlock() {
     const block = shownBlock;
     if (!block) return;
