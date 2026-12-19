@@ -20,6 +20,11 @@
   const BASE_INTENSITY = 60000;         // strength at the reference distance
   const REFERENCE_DISTANCE = 500;
 
+  // Each block uses 4 small lights, one near each corner of its middle plane.
+  // Together they spread the light across the whole block instead of one point.
+  // Offsets are in block units (the block is 1 unit wide before scaling).
+  const GLOW_CORNERS = [[-0.25, -0.25], [0.25, -0.25], [-0.25, 0.25], [0.25, 0.25]];
+
   let palette, panel, shownBlock = null;
   let brightInput, reachInput, flickerInput, colorInput;
   let brightValue, reachValue;
@@ -101,8 +106,24 @@
     return Math.max(100, size * 25);
   }
 
+  // Create the corner lights once per block
   function addBlockLight(block) {
-    if (!block.light) block.addLight(DEFAULT_COLOR, BASE_INTENSITY, REFERENCE_DISTANCE, false);
+    if (block.glowLights) return;
+
+    // Remove the single center light from the earlier version, if present
+    if (block.light) {
+      block.remove(block.light);
+      block.light = null;
+    }
+
+    const PointLightClass = app.player.light.constructor; // the game's PointLight
+    block.glowLights = [];
+    GLOW_CORNERS.forEach(function (corner) {
+      const light = new PointLightClass(DEFAULT_COLOR, 0, REFERENCE_DISTANCE);
+      light.position.set(corner[0], corner[1], 0); // middle plane of the block
+      block.add(light);
+      block.glowLights.push(light);
+    });
   }
 
   // Update every light block's light from its settings
@@ -121,10 +142,16 @@
       let wobble = 1;
       if (s.flicker) wobble = 0.75 + 0.25 * Math.sin(now * 0.012 + block.position.x * 0.1 + block.position.y * 0.07);
 
-      block.light.color.set(block.color);
-      block.light.distance = distance;
-      // Keep the same strength at any reach
-      block.light.intensity = BASE_INTENSITY * Math.pow(distance / REFERENCE_DISTANCE, 2) * s.brightness * wobble;
+      // Keep the same total strength at any reach. The corner lights share it,
+      // so from far away the block still looks like one light of the same strength.
+      const count = block.glowLights.length;
+      const intensity = BASE_INTENSITY * Math.pow(distance / REFERENCE_DISTANCE, 2) * s.brightness * wobble / count;
+
+      block.glowLights.forEach(function (light) {
+        light.color.set(block.color);
+        light.distance = distance;
+        light.intensity = intensity;
+      });
     });
   }
 
